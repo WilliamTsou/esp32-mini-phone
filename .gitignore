@@ -1,4 +1,16 @@
+
 .env
+
+# env and cache
 venv/
 __pycache__/
 *.pyc
+
+# voice file
+backend/audio_in/
+backend/audio_out/
+*.wav
+*.mp3
+# empty folder
+!backend/audio_in/.gitkeep
+!backend/audio_out/.gitkeep
