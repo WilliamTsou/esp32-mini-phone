@@ -1,16 +1,22 @@
+# ===== 絕對不能進 git 的機密 =====
+.env                 
 
-.env
-
-# env and cache
-venv/
+# ===== Python 快取（自動產生，可重生）=====
 __pycache__/
 *.pyc
+*.pyo
 
-# voice file
-backend/audio_in/
-backend/audio_out/
-*.wav
-*.mp3
-# empty folder
-!backend/audio_in/.gitkeep
-!backend/audio_out/.gitkeep
+# ===== 執行時產生的資料／輸出（可重生，不需版本控管）=====
+mettrics*.csv          
+audio_in/          
+audio_out/           
+
+# ===== 模型／大檔快取 =====
+*.bin
+*.onnx
+
+# ===== 編輯器 / 作業系統雜檔 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

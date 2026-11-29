@@ -2,11 +2,13 @@
 實作層 · LLM（大型語言模型）— 目前用 Claude。
 
 對外露出：
-  - create(messages): 帶著 system + 工具呼叫一次 Claude，內含「忙線自動重試」。
-  - AIBusyError: 重試用完還是失敗時丟出的例外，讓上層能改口說「忙線中」。
+  - create(messages): 「一次講完」版，帶 system + 工具呼叫一次 Claude，內含忙線自動重試。
+  - astream(messages): 「串流」版，邊生成邊吐 token（給 V2.1 的 /voice_stream 用）。
+  - AIBusyError: 重試用完仍失敗時丟出的例外。
 
-這一層只負責「怎麼跟 Claude 講一句話、講不通怎麼重試」。
-「要不要用工具、要不要記憶」那種邏輯不在這，在 agent 層。
+為什麼有兩個客戶端：
+  - 一般端點（/ask）用「同步」客戶端 _claude。
+  - 串流端點是 async 的，要用「非同步」客戶端 _aclaude，才能在裡面 await。
 換掉 Claude 改用別家，只改這個檔。
 """
 
@@ -22,15 +24,18 @@ class AIBusyError(Exception):
     """Claude 忙線或限流、重試多次仍失敗時丟出。"""
 
 
-# 建立 Claude 客戶端（自動讀環境變數 ANTHROPIC_API_KEY，config 已先 load_dotenv）。
+# 同步客戶端：給 /ask、/speak、/voice 那種「一次講完」的端點用。
 _claude = anthropic.Anthropic()
+
+# 非同步客戶端：給 /voice_stream 串流用（async 環境才能 await 它）。
+# 兩個都自動讀環境變數 ANTHROPIC_API_KEY（config 已先 load_dotenv）。
+_aclaude = anthropic.AsyncAnthropic()
 
 
 def create(messages: list[dict], max_retries: int = 4):
     """
-    呼叫 Claude（帶工具），回傳完整的回應物件。
-    遇到暫時性錯誤（限流、伺服器忙、連線斷）就「指數退避」重試：等 1、2、4… 秒再試。
-    試滿還是失敗 → 丟 AIBusyError，讓上層決定怎麼對使用者交代。
+    「一次講完」版：呼叫 Claude（帶工具），回傳完整回應物件。
+    遇到暫時性錯誤就指數退避重試；試滿仍失敗 → 丟 AIBusyError。
     """
     for attempt in range(max_retries):
         try:
@@ -50,3 +55,21 @@ def create(messages: list[dict], max_retries: int = 4):
                 time.sleep(wait)
             else:
                 raise AIBusyError() from e
+
+
+def astream(messages: list[dict]):
+    """
+    「串流」版：回傳一個串流情境管理器。用法：
+        async with llm.astream(msgs) as stream:
+            async for text in stream.text_stream:   # 每吐一小段文字
+                ...
+            final = await stream.get_final_message()  # 收尾，拿完整訊息（看 stop_reason）
+    注意：串流版先不做自動重試（串到一半要重試很複雜），錯誤由上層處理。
+    """
+    return _aclaude.messages.stream(
+        model=config.CLAUDE_MODEL,
+        max_tokens=config.MAX_TOKENS,
+        system=config.SYSTEM_PROMPT,
+        tools=tools.TOOLS,
+        messages=messages,
+    )
