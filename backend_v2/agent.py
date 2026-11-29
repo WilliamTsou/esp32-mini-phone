@@ -2,13 +2,15 @@
 邏輯層 · Agent（代理）— 問答的「大腦迴圈」與對話記憶。
 
 兩個版本：
-  - ask_ai(question):     一次講完版（給 /ask、/voice）。AI 用工具、記憶，最後回「整段文字」。
-  - stream_ai(question):  串流版（給 /voice_stream）。邊生成邊「逐句吐出語音 mp3」。
+  - ask_ai(question):     一次講完版（給 /ask、/voice）。
+  - stream_ai(question):  串流版（給 /voice_stream），邊生成邊逐句吐語音。
 
-串流版是本專案 V2.1 的核心，重點在：
-  Claude 吐字（llm.astream）→ 湊滿一句（遇到 。！？換行）→ 立刻 edge-tts 合成 → yield 出去。
-  使用者不必等整段講完，第一句好就先聽到。
+V2.2 優化：當 AI 同一輪要呼叫「好幾個工具」時（例如一次查台北和東京），
+  原本是一個一個排隊跑，現在改成「平行同時跑」，整輪的工具時間 ≈ 最慢那一個，而不是全部相加。
 """
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 import config
 import tools
@@ -30,8 +32,41 @@ def _find_sentence_end(text: str) -> int:
     return -1
 
 
+def _tool_blocks(content) -> list:
+    """從一則 AI 訊息裡挑出所有『要呼叫工具』的區塊。"""
+    return [b for b in content if b.type == "tool_use"]
+
+
+def _run_tools_parallel(blocks: list) -> list[dict]:
+    """
+    同一輪的多個工具『平行』執行（同步版，給 ask_ai 用）。
+    用執行緒池同時跑，整輪時間 ≈ 最慢的那個工具，而不是全部相加。
+    """
+    for b in blocks:
+        print(f"[tool] 呼叫 {b.name} {b.input}")
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        outs = list(ex.map(lambda b: tools.run_tool(b.name, b.input), blocks))
+    return [
+        {"type": "tool_result", "tool_use_id": b.id, "content": out}
+        for b, out in zip(blocks, outs)
+    ]
+
+
+async def _run_tools_parallel_async(blocks: list) -> list[dict]:
+    """多個工具平行執行（async 版，給 stream_ai 用）。每個工具丟到背景執行緒，一起等。"""
+    for b in blocks:
+        print(f"[tool] 呼叫 {b.name} {b.input}")
+    outs = await asyncio.gather(
+        *[asyncio.to_thread(tools.run_tool, b.name, b.input) for b in blocks]
+    )
+    return [
+        {"type": "tool_result", "tool_use_id": b.id, "content": out}
+        for b, out in zip(blocks, outs)
+    ]
+
+
 def ask_ai(question: str) -> str:
-    """一次講完版：自動用工具、記得上文，最後回整段文字。"""
+    """一次講完版：自動用工具（多工具平行）、記得上文，最後回整段文字。"""
     messages = conversation + [{"role": "user", "content": question}]
 
     for _ in range(5):   # 最多 5 輪工具呼叫（安全上限）
@@ -39,16 +74,7 @@ def ask_ai(question: str) -> str:
 
         if msg.stop_reason == "tool_use":
             messages.append({"role": "assistant", "content": msg.content})
-            results = []
-            for block in msg.content:
-                if block.type == "tool_use":
-                    print(f"[tool] 呼叫 {block.name} {block.input}")
-                    out = tools.run_tool(block.name, block.input)
-                    results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": out,
-                    })
+            results = _run_tools_parallel(_tool_blocks(msg.content))
             messages.append({"role": "user", "content": results})
             continue
 
@@ -62,20 +88,16 @@ def ask_ai(question: str) -> str:
 
 
 async def stream_ai(question: str):
-    """
-    串流版問答：一個 async 產生器，邊生成邊『逐句吐出語音 mp3』。
-    跟 ask_ai 一樣會用工具、記憶，差別只在「不等整段，湊一句就先合成、先吐」。
-    """
+    """串流版問答：async 產生器，邊生成邊逐句吐語音 mp3。多工具同一輪平行呼叫。"""
     messages = conversation + [{"role": "user", "content": question}]
-    answer_parts: list[str] = []   # 收集所有講出來的句子，最後拼起來存進記憶
+    answer_parts: list[str] = []
 
     for _ in range(5):             # 最多 5 輪工具呼叫（安全上限）
-        buf = ""                   # 還沒湊成一句的零碎文字，暫存在這
+        buf = ""                   # 還沒湊成一句的零碎文字
         async with llm.astream(messages) as stream:
             async for text in stream.text_stream:   # Claude 一小段一小段吐字
                 buf += text
-                # 只要湊滿一句就先吐，可能一次湊到好幾句，所以用 while 清乾淨
-                while True:
+                while True:                          # 湊滿一句就先吐，可能一次好幾句
                     cut = _find_sentence_end(buf)
                     if cut == -1:
                         break
@@ -84,29 +106,18 @@ async def stream_ai(question: str):
                     if sentence:
                         answer_parts.append(sentence)
                         yield await tts.synthesize_async(sentence)
-            final = await stream.get_final_message()   # 收尾，看這一輪是不是要用工具
+            final = await stream.get_final_message()
 
         if final.stop_reason == "tool_use":
-            # 這一輪是去呼叫工具。把殘留的半句先吐掉，再跑工具、繼續下一輪。
             tail = buf.strip()
             if tail:
                 answer_parts.append(tail)
                 yield await tts.synthesize_async(tail)
             messages.append({"role": "assistant", "content": final.content})
-            results = []
-            for block in final.content:
-                if block.type == "tool_use":
-                    print(f"[tool] 呼叫 {block.name} {block.input}")
-                    out = tools.run_tool(block.name, block.input)
-                    results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": out,
-                    })
+            results = await _run_tools_parallel_async(_tool_blocks(final.content))
             messages.append({"role": "user", "content": results})
             continue
 
-        # end_turn：最後殘留的半句也吐掉，然後存記憶、結束。
         tail = buf.strip()
         if tail:
             answer_parts.append(tail)
