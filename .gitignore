@@ -1,16 +1,22 @@
+# ===== 絕對不能進 git 的機密 =====
+.env                 # 你的 ANTHROPIC_API_KEY 在這，外洩等於別人拿你的錢燒 API
 
-.env
-
-# env and cache
-venv/
+# ===== Python 快取（自動產生，可重生）=====
 __pycache__/
 *.pyc
+*.pyo
 
-# voice file
-backend/audio_in/
-backend/audio_out/
-*.wav
-*.mp3
-# empty folder
-!backend/audio_in/.gitkeep
-!backend/audio_out/.gitkeep
+# ===== 執行時產生的資料／輸出（可重生，不需版本控管）=====
+mettrics*.csv          # 效能量測紀錄，每次跑 /voice 會長出來
+audio_in/            # 收到的錄音
+audio_out/           # 合成的回覆聲音
+
+# ===== 模型／大檔快取 =====
+*.bin
+*.onnx
+
+# ===== 編輯器 / 作業系統雜檔 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

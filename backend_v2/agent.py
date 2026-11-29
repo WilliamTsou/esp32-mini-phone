@@ -1,37 +1,43 @@
 """
 邏輯層 · Agent（代理）— 問答的「大腦迴圈」與對話記憶。
 
-這一層負責的事，是 LLM 本身不會做、要靠我們寫程式才成立的：
-  1. 代理迴圈（agentic loop）：AI 想用工具 → 我們執行 → 把結果交回 → AI 再想，
-     直到它給出純文字答案為止。
-  2. 對話記憶：記得前面講過的話（conversation），所以能接續上文（例如「那明天呢」）。
+兩個版本：
+  - ask_ai(question):     一次講完版（給 /ask、/voice）。AI 用工具、記憶，最後回「整段文字」。
+  - stream_ai(question):  串流版（給 /voice_stream）。邊生成邊「逐句吐出語音 mp3」。
 
-它只「指揮」別層：要講話找 llm，要執行工具找 tools。
-它不知道 Claude 怎麼重試、edge-tts 怎麼發音——那是實作層的事。這就是分層。
+串流版是本專案 V2.1 的核心，重點在：
+  Claude 吐字（llm.astream）→ 湊滿一句（遇到 。！？換行）→ 立刻 edge-tts 合成 → yield 出去。
+  使用者不必等整段講完，第一句好就先聽到。
 """
 
 import config
 import tools
-from services import llm
+from services import llm, tts
 
 
 # 對話記憶：記得前面講過的話。單一使用者，用一個全域清單就夠。
 conversation: list[dict] = []
 
+# 句子的結尾符號：湊到這些字，就代表一句講完了，可以先拿去合成。
+SENTENCE_ENDINGS = "。！？!?\n"
+
+
+def _find_sentence_end(text: str) -> int:
+    """回傳第一個句尾符號的『後一格』位置；沒有就回 -1。"""
+    for i, ch in enumerate(text):
+        if ch in SENTENCE_ENDINGS:
+            return i + 1
+    return -1
+
 
 def ask_ai(question: str) -> str:
-    """
-    問 AI，回傳答案文字。會自動用工具、會記得上文。
-    重試用完仍失敗時，llm.create 會丟 AIBusyError，由呼叫者（pipeline / 端點）接住。
-    """
-    # 這一輪的工作訊息 = 之前的記憶 + 這次的新問題
+    """一次講完版：自動用工具、記得上文，最後回整段文字。"""
     messages = conversation + [{"role": "user", "content": question}]
 
-    for _ in range(5):   # 最多 5 輪工具呼叫，避免無限迴圈（安全上限，不是正常值）
+    for _ in range(5):   # 最多 5 輪工具呼叫（安全上限）
         msg = llm.create(messages)
 
         if msg.stop_reason == "tool_use":
-            # AI 想呼叫工具：先把它的「我要用工具」訊息記下來
             messages.append({"role": "assistant", "content": msg.content})
             results = []
             for block in msg.content:
@@ -43,18 +49,70 @@ def ask_ai(question: str) -> str:
                         "tool_use_id": block.id,
                         "content": out,
                     })
-            # 把工具結果交回給 AI，讓它繼續想
             messages.append({"role": "user", "content": results})
             continue
 
-        # 沒有要用工具了 → 這就是最後的文字答案
-        # content 可能夾著「思考區塊」，只挑 type == "text" 的接起來
         answer = "".join(b.text for b in msg.content if b.type == "text").strip()
-
-        # 存進記憶（只存乾淨的一問一答，不存工具的來回細節），並修剪長度
         conversation.append({"role": "user", "content": question})
         conversation.append({"role": "assistant", "content": answer})
         del conversation[:-config.MAX_HISTORY]
         return answer
 
     return "抱歉，我想太久了，等等再問我一次。"
+
+
+async def stream_ai(question: str):
+    """
+    串流版問答：一個 async 產生器，邊生成邊『逐句吐出語音 mp3』。
+    跟 ask_ai 一樣會用工具、記憶，差別只在「不等整段，湊一句就先合成、先吐」。
+    """
+    messages = conversation + [{"role": "user", "content": question}]
+    answer_parts: list[str] = []   # 收集所有講出來的句子，最後拼起來存進記憶
+
+    for _ in range(5):             # 最多 5 輪工具呼叫（安全上限）
+        buf = ""                   # 還沒湊成一句的零碎文字，暫存在這
+        async with llm.astream(messages) as stream:
+            async for text in stream.text_stream:   # Claude 一小段一小段吐字
+                buf += text
+                # 只要湊滿一句就先吐，可能一次湊到好幾句，所以用 while 清乾淨
+                while True:
+                    cut = _find_sentence_end(buf)
+                    if cut == -1:
+                        break
+                    sentence = buf[:cut].strip()
+                    buf = buf[cut:]
+                    if sentence:
+                        answer_parts.append(sentence)
+                        yield await tts.synthesize_async(sentence)
+            final = await stream.get_final_message()   # 收尾，看這一輪是不是要用工具
+
+        if final.stop_reason == "tool_use":
+            # 這一輪是去呼叫工具。把殘留的半句先吐掉，再跑工具、繼續下一輪。
+            tail = buf.strip()
+            if tail:
+                answer_parts.append(tail)
+                yield await tts.synthesize_async(tail)
+            messages.append({"role": "assistant", "content": final.content})
+            results = []
+            for block in final.content:
+                if block.type == "tool_use":
+                    print(f"[tool] 呼叫 {block.name} {block.input}")
+                    out = tools.run_tool(block.name, block.input)
+                    results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": out,
+                    })
+            messages.append({"role": "user", "content": results})
+            continue
+
+        # end_turn：最後殘留的半句也吐掉，然後存記憶、結束。
+        tail = buf.strip()
+        if tail:
+            answer_parts.append(tail)
+            yield await tts.synthesize_async(tail)
+        answer = "".join(answer_parts).strip()
+        conversation.append({"role": "user", "content": question})
+        conversation.append({"role": "assistant", "content": answer})
+        del conversation[:-config.MAX_HISTORY]
+        return
