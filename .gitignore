@@ -7,7 +7,7 @@ __pycache__/
 *.pyo
 
 # ===== 執行時產生的資料／輸出（可重生，不需版本控管）=====
-mettrics*.csv          
+metrics*.csv          
 audio_in/          
 audio_out/           
 
@@ -20,3 +20,5 @@ audio_out/
 .idea/
 .DS_Store
 Thumbs.db
+
+knowledge/about_me.txt
