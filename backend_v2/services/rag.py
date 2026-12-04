@@ -46,7 +46,7 @@ def build_index() -> None:
     print(f"[rag] 建立索引完成，共 {len(_chunks)} 段")
 
 
-def retrieve(question: str, k: int = 3, min_score: float = 0.3) -> list[str]:
+def retrieve(question: str, k: int = 5, min_score: float = 0.25) -> list[str]:
     """
     撈最相關的段落：問題轉向量 → 算餘弦相似度 → 取前 k，但低於門檻的丟掉。
     會印出撈到的段落與分數，讓你看清楚 AI 到底拿到什麼參考資料。
